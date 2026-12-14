@@ -3,7 +3,8 @@ import os
 import re
 import io
 import copy
-from concurrent.futures import ProcessPoolExecutor
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pypdf import PdfReader, PdfWriter
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -35,6 +36,11 @@ MAPPING_EXCEL_NAME = "PDF_Mapping.xlsx"
 # column are shown as ">previous value". Add any other end markers here,
 # e.g. EXTRA_END_MARKERS = {1000, 100000}
 EXTRA_END_MARKERS = set()
+
+# A LONG all-9s value (999999, 99999999999 ...) that is the LARGEST value of a
+# fixed column is shown as ">previous value" ANYWHERE in the column.
+# Shorter ones (99, 999) are changed only in the bottom rows.
+BIG_MARKER_DIGITS = 6
 
 # Number of CPU processes used to build PDFs. None = automatic, 1 = no parallel.
 WORKERS = None
@@ -85,12 +91,35 @@ def is_end_marker(n):
     return n in EXTRA_END_MARKERS or (n > 9 and set(str(n)) == {"9"})
 
 
+def mark_big_values(values, shown):
+    """Replace the largest long-9s value with ">previous value", in any row."""
+    numbers = [whole_number(v) for v in values]
+    biggest = max((n for n in numbers if n is not None), default=None)
+    if biggest is None or biggest <= 0:
+        return
+    digits = str(biggest)
+    if set(digits) != {"9"} or len(digits) < BIG_MARKER_DIGITS:
+        return
+
+    others = [n for n in numbers if n is not None and -10 <= n < biggest]
+    if not others:
+        return
+
+    prev = max(others)      # used only if there is no value above
+    for i, n in enumerate(numbers):
+        if n == biggest:
+            shown[i] = f">{prev}"
+        elif n is not None and n >= -10:
+            prev = n
+
+
 def format_fixed_column(values):
     """
     Display text for one fixed column. Only the LAST rows are changed:
     1,2,...,11,99,99  ->  1,2,...,11,>11,>11
     """
     shown = [transform_display(v) for v in values]
+    mark_big_values(values, shown)
 
     end = len(values)
     while end > 0 and str(values[end - 1]).strip() == "":   # ignore blank bottom rows
@@ -330,6 +359,36 @@ def build_one(job):
     return data, len(PdfReader(io.BytesIO(data)).pages)
 
 
+def fmt_time(seconds):
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+
+
+class Progress:
+    """One updating line: PDFs done, % of work done, time used and time left."""
+
+    def __init__(self, jobs):
+        # big sheets take longer, so each PDF is weighted by its number of cells
+        self.weight = {k: job[0].size + 200 for k, job in jobs.items()}
+        self.total = sum(self.weight.values())
+        self.count = len(jobs)
+        self.done = 0
+        self.work = 0
+        self.start = time.time()
+
+    def update(self, key):
+        self.done += 1
+        self.work += self.weight[key]
+        used = time.time() - self.start
+        left = used * (self.total - self.work) / self.work
+        line = (f" Built {self.done} of {self.count} PDFs | {100 * self.work / self.total:.0f}% "
+                f"| used {fmt_time(used)} | about {fmt_time(left)} left | {key}")
+        print(line.ljust(110), end="\r", flush=True)
+        if self.done == self.count:
+            print()
+
+
 def build_all(jobs, workers):
     """jobs: {key: job}. Returns {key: (bytes, page_count)}."""
     keys = list(jobs)
@@ -338,12 +397,24 @@ def build_all(jobs, workers):
 
     if workers > 1:
         try:
+            progress = Progress(jobs)
+            results = {}
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                return dict(zip(keys, pool.map(build_one, [jobs[k] for k in keys])))
+                futures = {pool.submit(build_one, jobs[k]): k for k in keys}
+                for future in as_completed(futures):
+                    k = futures[future]
+                    results[k] = future.result()
+                    progress.update(k)
+            return results
         except BrokenProcessPool:
-            print(" Parallel mode not available here - running one by one")
+            print("\n Parallel mode not available here - running one by one")
 
-    return {k: build_one(jobs[k]) for k in keys}
+    progress = Progress(jobs)
+    results = {}
+    for k in keys:
+        results[k] = build_one(jobs[k])
+        progress.update(k)
+    return results
 
 
 # ===== MERGING WITH SIZE LIMIT =====
@@ -411,6 +482,22 @@ def split_into_parts(items, max_bytes):
     return parts
 
 
+def find_replaced(memname, df, fixed_cols):
+    """List the fixed-column values that are shown as ">..." in the PDF."""
+    counts = {}
+    for col in fixed_cols:
+        if col not in df.columns:
+            continue
+        values = [clean_text(v) for v in df[col].tolist()]
+        for value, text in zip(values, format_fixed_column(values)):
+            if text.startswith(">") and text != value:
+                key = (col, value, text)
+                counts[key] = counts.get(key, 0) + 1
+    return [{"MemName": memname, "Column": col, "Excel Value": value,
+             "Shown In PDF": text, "Rows": n}
+            for (col, value, text), n in counts.items()]
+
+
 # ===== MAPPING EXCEL (one row per memname) =====
 MAPPING_COLUMNS = ["Group_Val", "SRT_TAB_ID", "MemName", "PDF Name", "Start Page", "End Page", "PDF Part"]
 
@@ -431,7 +518,7 @@ def add_unique(lst, value):
         lst.append(value)
 
 
-def save_mapping_excel(rows, path):
+def save_mapping_excel(rows, path, replaced):
     df = pd.DataFrame(rows, columns=MAPPING_COLUMNS + ["Missing"])
     missing_flags = df["Missing"].tolist()
     df = df[MAPPING_COLUMNS]
@@ -471,6 +558,20 @@ def save_mapping_excel(rows, path):
             ws.column_dimensions[get_column_letter(idx)].width = longest + 4
 
         ws.freeze_panes = "A2"
+
+        # second sheet: which values were replaced
+        columns = ["MemName", "Column", "Excel Value", "Shown In PDF", "Rows"]
+        pd.DataFrame(replaced, columns=columns).to_excel(
+            writer, index=False, sheet_name="Replaced_Values")
+        rs = writer.sheets["Replaced_Values"]
+        for cell in rs[1]:
+            cell.font = Font(bold=True)
+            cell.fill = header_fill
+            cell.border = border
+        for idx, col_cells in enumerate(rs.columns, start=1):
+            longest = max(len(str(c.value)) for c in col_cells if c.value is not None)
+            rs.column_dimensions[get_column_letter(idx)].width = longest + 4
+        rs.freeze_panes = "A2"
 
 
 # ===== MAIN FUNCTION =====
@@ -543,8 +644,8 @@ def generate_single_reports(input_file, config_file, output_folder,
 
     # ---------- Step 3: merge per group (max size enforced) ----------
     all_parts = []
-    for group_val, members in groups.items():
-        print(f" Merging Group_Val = {group_val} ({len(members)} memname(s))")
+    for group_no, (group_val, members) in enumerate(groups.items(), start=1):
+        print(f" Merging group {group_no} of {len(groups)}: Group_Val = {group_val} ({len(members)} memname(s))")
         items = [(memname, *built[key]) for memname, key in members]
         all_parts.extend(split_into_parts(items, max_bytes))
 
@@ -559,7 +660,7 @@ def generate_single_reports(input_file, config_file, output_folder,
         with open(final_path, "wb") as f:
             _build_writer(segments).write(f)
         all_pdfs.append(final_path)
-        print(f"    Saved: {final_path}  ({os.path.getsize(final_path) / 1024 / 1024:.2f} MB)")
+        print(f"    Saved {file_no} of {total_files}: {final_path}  ({os.path.getsize(final_path) / 1024 / 1024:.2f} MB)")
 
         page = 1
         for memname, _, pages in segments:
@@ -589,7 +690,11 @@ def generate_single_reports(input_file, config_file, output_folder,
         })
 
     mapping_path = os.path.join(final_folder, MAPPING_EXCEL_NAME)
-    save_mapping_excel(mapping_rows, mapping_path)
+    replaced = []
+    for key, (df, fixed_cols, _) in jobs.items():
+        name = info[key]["name"] if key in info else key
+        replaced.extend(find_replaced(name, df, fixed_cols))
+    save_mapping_excel(mapping_rows, mapping_path, replaced)
     print(f"\n Mapping sheet saved: {mapping_path}")
 
     print(" DONE")
